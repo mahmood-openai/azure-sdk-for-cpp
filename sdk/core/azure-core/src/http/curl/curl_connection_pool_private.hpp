@@ -84,6 +84,7 @@ namespace Azure { namespace Core { namespace Http { namespace _detail {
      * ConnectionTimeout value, specified in options.
      * @param resetPool Request the pool to remove all current connections for the provided
      * options to force the creation of a new connection.
+     * @param reuseOrder Which end of the compatible idle list to check first.
      *
      * @return #Azure::Core::Http::CurlNetworkConnection to use.
      */
@@ -91,7 +92,8 @@ namespace Azure { namespace Core { namespace Http { namespace _detail {
         Request& request,
         CurlTransportOptions const& options,
         std::chrono::milliseconds connectionTimeoutOverride = std::chrono::milliseconds{0},
-        bool resetPool = false);
+        bool resetPool = false,
+        CurlConnectionReuseOrder reuseOrder = CurlConnectionReuseOrder::Lifo);
 
     /**
      * @brief Moves a connection back to the pool to be re-used.

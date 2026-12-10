@@ -71,30 +71,37 @@ Out of the box, the Azure SDK for C++ supports the libcurl and WinHTTP libraries
 
 #### Curl connection reuse
 
-Curl transports normally reuse the most recently returned compatible connection (LIFO).
-Set `EnableFifoConnectionReuse` to choose the oldest compatible idle connection instead.
-Either transport can use the same pool. To discard only the connection used by an operation,
-pass a context with `CurlTransport::DiscardConnection` set to `true`:
+By default, `CurlTransport` borrows the most recently returned compatible connection (LIFO).
+Pass `CurlConnectionReuseOrder::Fifo` to borrow the one that has been idle the longest.
+Both orders use the same pool. Idle time starts when the previous response stream releases the
+connection.
+
+For one request, call `SendAndDiscardConnection` in place of `Send`. The transport can still
+borrow a pooled connection. Only the connection that delivers this response is marked for
+closure, and the body remains readable.
 
 ```cpp
 #include <azure/core/http/curl_transport.hpp>
 
-void ReadWithoutReturningConnection(Azure::Core::Url const& url, Azure::Core::Context const& context)
+std::vector<uint8_t> ReadOnce(Azure::Core::Url const& url, Azure::Core::Context const& context)
 {
   using namespace Azure::Core::Http;
-  CurlTransportOptions options;
-  options.EnableFifoConnectionReuse = true;
-  CurlTransport transport(options);
+  CurlTransport transport(CurlTransportOptions{}, CurlConnectionReuseOrder::Fifo);
   Request request(HttpMethod::Get, url);
-  auto discardContext = context.WithValue(CurlTransport::DiscardConnection, true);
-  auto response = transport.Send(request, discardContext);
-  auto body = response->ExtractBodyStream();
-  body->ReadToEnd(context);
+  auto response = transport.SendAndDiscardConnection(request, context);
+  auto stream = response->ExtractBodyStream();
+  return stream->ReadToEnd(context);
 }
 ```
 
-The discard setting still allows the operation to use an idle connection. The connection is
-closed when the response body stream is destroyed, not while the caller is still reading it.
+The connection closes when the stream is destroyed. If you leave the stream in the response,
+destroying the response releases it. If you extract the stream, it retains the connection even
+after EOF until you release the stream.
+
+This choice applies to one call on the concrete curl transport. If curl replaces a failed
+connection during that call, it discards the replacement that serves the response. A later
+`Send`, including a retry by an outer policy, uses normal reuse rules. The request and context
+carry no discard flag. Protocol upgrades retain their usual ownership rules.
 
 ## Troubleshooting
 

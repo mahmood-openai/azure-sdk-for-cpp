@@ -75,8 +75,6 @@
 #include <thread>
 
 namespace {
-std::string const LogMsgPrefix = "[CURL Transport Adapter]: ";
-
 template <typename T>
 #if defined(_MSC_VER)
 #pragma warning(push)
@@ -189,6 +187,15 @@ int pollSocketUntilEventOrTimeout(
 using Azure::Core::Diagnostics::Logger;
 using Azure::Core::Diagnostics::_internal::Log;
 
+void LogVerbose(char const* message)
+{
+  if (Log::ShouldWrite(Logger::Level::Verbose))
+  {
+    static std::string const prefix = "[CURL Transport Adapter]: ";
+    Log::Write(Logger::Level::Verbose, prefix + message);
+  }
+}
+
 #if defined(AZ_PLATFORM_WINDOWS)
 // Windows needs this after every write to socket or performance would be reduced to 1/4 for
 // uploading operation.
@@ -208,6 +215,19 @@ void WinSocketSetBuffSize(curl_socket_t socket)
   }
 }
 #endif
+
+using IdleConnections
+    = decltype(Azure::Core::Http::_detail::CurlConnectionPool::ConnectionPoolIndex)::mapped_type;
+
+// Returns always go to the front. Detach the expired tail under the pool mutex so the
+// caller can release the sockets after unlocking, regardless of checkout order.
+void ExtractExpiredConnections(IdleConnections& idle, IdleConnections& expired)
+{
+  while (!idle.empty() && idle.back()->IsExpired())
+  {
+    expired.splice(expired.end(), idle, std::prev(idle.end()));
+  }
+}
 
 static void CleanupThread()
 {
@@ -237,35 +257,12 @@ static void CleanupThread()
       break;
     }
 
-    decltype(CurlConnectionPool::g_curlConnectionPool
-                 .ConnectionPoolIndex)::mapped_type connectionsToBeCleaned;
-
-    // loop the connection pool index - Note: lock is re-taken for the mutex
-    // Notes: The size of each host-index is always expected to be greater than 0 because the
-    // host-index is removed anytime it becomes empty.
+    IdleConnections connectionsToBeCleaned;
     for (auto index = CurlConnectionPool::g_curlConnectionPool.ConnectionPoolIndex.begin();
          index != CurlConnectionPool::g_curlConnectionPool.ConnectionPoolIndex.end();)
     {
-      // Connections are added with push_front regardless of checkout order. The oldest
-      // connections are at the end, so walk backwards until a non-expired connection is found.
       auto& connectionList = index->second;
-      auto connectionIter = connectionList.end();
-      while (connectionIter != connectionList.begin())
-      {
-        --connectionIter;
-        if ((*connectionIter)->IsExpired())
-        {
-          // remove connection from the pool and update the connection to the next one
-          // which is going to be list.end()
-          connectionsToBeCleaned.emplace_back(std::move(*connectionIter));
-          connectionIter = connectionList.erase(connectionIter);
-        }
-        else
-        {
-          break;
-        }
-      }
-
+      ExtractExpiredConnections(connectionList, connectionsToBeCleaned);
       if (connectionList.empty())
       {
         index = CurlConnectionPool::g_curlConnectionPool.ConnectionPoolIndex.erase(index);
@@ -346,8 +343,6 @@ using Azure::Core::Http::_detail::CurlConnectionPool;
 Azure::Core::Http::_detail::CurlConnectionPool
     Azure::Core::Http::_detail::CurlConnectionPool::g_curlConnectionPool;
 
-const Context::Key CurlTransport::DiscardConnection{};
-
 CurlTransport::CurlTransport(Azure::Core::Http::Policies::TransportOptions const& options)
     : CurlTransport(CurlTransportOptionsFromTransportOptions(options))
 {
@@ -355,8 +350,23 @@ CurlTransport::CurlTransport(Azure::Core::Http::Policies::TransportOptions const
 
 std::unique_ptr<RawResponse> CurlTransport::Send(Request& request, Context const& context)
 {
+  return SendImpl(request, context, false);
+}
+
+std::unique_ptr<RawResponse> CurlTransport::SendAndDiscardConnection(
+    Request& request,
+    Context const& context)
+{
+  return SendImpl(request, context, true);
+}
+
+std::unique_ptr<RawResponse> CurlTransport::SendImpl(
+    Request& request,
+    Context const& context,
+    bool discardConnection)
+{
   // Create CurlSession to perform request
-  Log::Write(Logger::Level::Verbose, LogMsgPrefix + "Creating a new session.");
+  LogVerbose("Creating a new session.");
 
   auto connectionTimeoutOverride = std::chrono::milliseconds{0};
   {
@@ -368,15 +378,14 @@ std::unique_ptr<RawResponse> CurlTransport::Send(Request& request, Context const
     }
   }
 
-  bool discardConnection = false;
-  context.TryGetValue(DiscardConnection, discardConnection);
-
-  auto session = std::make_unique<CurlSession>(
-      request,
-      CurlConnectionPool::g_curlConnectionPool.ExtractOrCreateCurlConnection(
-          request, m_options, connectionTimeoutOverride, false),
-      m_options,
-      discardConnection);
+  auto createSession = [&](bool resetPool) {
+    return std::make_unique<CurlSession>(
+        request,
+        CurlConnectionPool::g_curlConnectionPool.ExtractOrCreateCurlConnection(
+            request, m_options, connectionTimeoutOverride, resetPool, m_reuseOrder),
+        m_options);
+  };
+  auto session = createSession(false);
 
   CURLcode performing;
 
@@ -399,21 +408,18 @@ std::unique_ptr<RawResponse> CurlTransport::Send(Request& request, Context const
     // clean (remove connections) and create a new one. This is because, keep getting connections
     // that fail to perform means a general network disconnection where all connections in the pool
     // won't be no longer valid.
-    session = std::make_unique<CurlSession>(
-        request,
-        CurlConnectionPool::g_curlConnectionPool.ExtractOrCreateCurlConnection(
-            request,
-            m_options,
-            connectionTimeoutOverride,
-            getConnectionOpenIntent + 1 >= _detail::RequestPoolResetAfterConnectionFailed),
-        m_options,
-        discardConnection);
+    session = createSession(
+        getConnectionOpenIntent + 1 >= _detail::RequestPoolResetAfterConnectionFailed);
   }
 
   if (performing != CURLE_OK)
   {
     throw TransportException(
         "Error while sending request. " + std::string(curl_easy_strerror(performing)));
+  }
+  if (discardConnection)
+  {
+    session->DiscardConnectionOnRelease();
   }
   if (HasWebSocketSupport())
   {
@@ -424,9 +430,7 @@ std::unique_ptr<RawResponse> CurlTransport::Send(Request& request, Context const
     }
   }
 
-  Log::Write(
-      Logger::Level::Verbose,
-      LogMsgPrefix + "Request completed. Moving response out of session and session to response.");
+  LogVerbose("Request completed. Moving response out of session and session to response.");
 
   // Move Response out of the session
   auto response = session->ExtractResponse();
@@ -446,7 +450,7 @@ CURLcode CurlSession::Perform(Context const& context)
     auto hostHeader = headers.find("Host");
     if (hostHeader == headers.end())
     {
-      Log::Write(Logger::Level::Verbose, LogMsgPrefix + "No Host in request headers. Adding it");
+      LogVerbose("No Host in request headers. Adding it");
       std::string hostName = this->m_request.GetUrl().GetHost();
       auto port = this->m_request.GetUrl().GetPort();
       if (port != 0)
@@ -460,7 +464,7 @@ CURLcode CurlSession::Perform(Context const& context)
         && this->m_request.GetMethod() != HttpMethod::Delete
         && headers.find("content-length") == headers.end())
     {
-      Log::Write(Logger::Level::Verbose, LogMsgPrefix + "No content-length in headers. Adding it");
+      LogVerbose("No content-length in headers. Adding it");
       this->m_request.SetHeader(
           "content-length", std::to_string(this->m_request.GetBodyStream()->Length()));
     }
@@ -470,7 +474,7 @@ CURLcode CurlSession::Perform(Context const& context)
   if (m_httpProxy.HasValue() && m_request.GetUrl().GetScheme() == "http"
       && m_httpProxyUser.HasValue() && m_httpProxyPassword.HasValue())
   {
-    Log::Write(Logger::Level::Verbose, LogMsgPrefix + "Setting proxy authentication header");
+    LogVerbose("Setting proxy authentication header");
     this->m_request.SetHeader(
         "Proxy-Authorization",
         "Basic "
@@ -481,14 +485,14 @@ CURLcode CurlSession::Perform(Context const& context)
   // use expect:100 for PUT requests. Server will decide if it can take our request
   if (this->m_request.GetMethod() == HttpMethod::Put)
   {
-    Log::Write(Logger::Level::Verbose, LogMsgPrefix + "Using 100-continue for PUT request");
+    LogVerbose("Using 100-continue for PUT request");
     this->m_request.SetHeader("expect", "100-continue");
   }
 
   // Send request. If the connection assigned to this curlSession is closed or the socket is
   // somehow lost, libcurl will return CURLE_UNSUPPORTED_PROTOCOL
   // (https://curl.haxx.se/libcurl/c/curl_easy_send.html). Return the error back.
-  Log::Write(Logger::Level::Verbose, LogMsgPrefix + "Send request without payload");
+  LogVerbose("Send request without payload");
 
   auto result = SendRawHttp(context);
   if (result != CURLE_OK)
@@ -496,7 +500,7 @@ CURLcode CurlSession::Perform(Context const& context)
     return result;
   }
 
-  Log::Write(Logger::Level::Verbose, LogMsgPrefix + "Parse server response");
+  LogVerbose("Parse server response");
   result = ReadStatusLineAndHeadersFromRawResponse(context);
   if (result != CURLE_OK)
   {
@@ -511,17 +515,17 @@ CURLcode CurlSession::Perform(Context const& context)
     return result;
   }
 
-  Log::Write(Logger::Level::Verbose, LogMsgPrefix + "Check server response before upload starts");
+  LogVerbose("Check server response before upload starts");
   // Check server response from Expect:100-continue for PUT;
   // This help to prevent us from start uploading data when Server can't handle it
   if (this->m_lastStatusCode != HttpStatusCode::Continue)
   {
-    Log::Write(Logger::Level::Verbose, LogMsgPrefix + "Server rejected the upload request");
+    LogVerbose("Server rejected the upload request");
     m_sessionState = SessionState::STREAMING;
     return result; // Won't upload.
   }
 
-  Log::Write(Logger::Level::Verbose, LogMsgPrefix + "Upload payload");
+  LogVerbose("Upload payload");
   if (this->m_bodyStartInBuffer < this->m_innerBufferSize)
   {
     // If internal buffer has more data after the 100-continue means Server return an error.
@@ -543,7 +547,7 @@ CURLcode CurlSession::Perform(Context const& context)
     return result; // will throw transport exception before trying to read
   }
 
-  Log::Write(Logger::Level::Verbose, LogMsgPrefix + "Upload completed. Parse server response");
+  LogVerbose("Upload completed. Parse server response");
   result = ReadStatusLineAndHeadersFromRawResponse(context);
   if (result != CURLE_OK)
   {
@@ -2254,7 +2258,8 @@ std::unique_ptr<CurlNetworkConnection> CurlConnectionPool::ExtractOrCreateCurlCo
     Request& request,
     CurlTransportOptions const& options,
     std::chrono::milliseconds connectionTimeoutOverride,
-    bool resetPool)
+    bool resetPool,
+    CurlConnectionReuseOrder reuseOrder)
 {
   uint16_t port = request.GetUrl().GetPort();
   // Generate a display name for the host being connected to
@@ -2263,75 +2268,58 @@ std::unique_ptr<CurlNetworkConnection> CurlConnectionPool::ExtractOrCreateCurlCo
   std::string const connectionKey
       = GetConnectionKey(hostDisplayName, options, connectionTimeoutOverride);
 
+  std::unique_ptr<CurlNetworkConnection> connection;
   {
-    decltype(CurlConnectionPool::g_curlConnectionPool
-                 .ConnectionPoolIndex)::mapped_type connectionsToBeClosed;
-
-    // Critical section. Needs to own ConnectionPoolMutex before executing
-    // Lock mutex to access connection pool. mutex is unlock as soon as lock is out of scope
-    std::unique_lock<std::mutex> lock(CurlConnectionPool::ConnectionPoolMutex);
-
-    // get a ref to the pool from the map of pools
-    auto hostPoolIndex = g_curlConnectionPool.ConnectionPoolIndex.find(connectionKey);
-
-    if (hostPoolIndex != g_curlConnectionPool.ConnectionPoolIndex.end()
-        && hostPoolIndex->second.size() > 0)
+    IdleConnections toClose;
+    std::lock_guard<std::mutex> lock(ConnectionPoolMutex);
+    auto entry = ConnectionPoolIndex.find(connectionKey);
+    if (entry != ConnectionPoolIndex.end())
     {
+      auto& idle = entry->second;
       if (resetPool)
       {
-        connectionsToBeClosed = std::move(hostPoolIndex->second);
-        // clean the pool-index as requested in the call. Typically to force a new connection to be
-        // created and to discard all current connections in the pool for the host-index. A caller
-        // might request this after getting broken/closed connections multiple-times.
-        hostPoolIndex->second.clear();
-        Log::Write(Logger::Level::Verbose, LogMsgPrefix + "Reset connection pool requested.");
+        toClose.swap(idle);
       }
       else
       {
-        auto& connections = hostPoolIndex->second;
-        if (options.EnableFifoConnectionReuse)
+        bool const fifo = reuseOrder == CurlConnectionReuseOrder::Fifo;
+        if (fifo)
         {
-          // FIFO may reach expired entries before the background cleaner does. Unlink them
-          // here and close them after releasing the pool mutex.
-          while (!connections.empty() && connections.back()->IsExpired())
-          {
-            connectionsToBeClosed.splice(
-                connectionsToBeClosed.end(), connections, std::prev(connections.end()));
-          }
+          // The oldest entry may have expired since the cleaner last ran.
+          ExtractExpiredConnections(idle, toClose);
         }
-
-        std::unique_ptr<CurlNetworkConnection> connection;
-        if (!connections.empty())
+        if (!idle.empty())
         {
-          auto selected = options.EnableFifoConnectionReuse ? std::prev(connections.end())
-                                                            : connections.begin();
+          auto selected = fifo ? std::prev(idle.end()) : idle.begin();
           connection = std::move(*selected);
-          connections.erase(selected);
+          idle.erase(selected);
         }
-
-        if (connections.empty())
-        {
-          g_curlConnectionPool.ConnectionPoolIndex.erase(hostPoolIndex);
-        }
-
-        if (connection)
-        {
-          Log::Write(Logger::Level::Verbose, LogMsgPrefix + "Re-using connection from the pool.");
-          return connection;
-        }
+      }
+      if (idle.empty())
+      {
+        ConnectionPoolIndex.erase(entry);
       }
     }
   }
 
+  if (connection)
+  {
+    LogVerbose("Re-using connection from the pool.");
+    return connection;
+  }
+  if (resetPool)
+  {
+    LogVerbose("Reset connection pool requested.");
+  }
+
   // Creating a new connection is thread safe. No need to lock mutex here.
   // No available connection for the pool for the required host. Create one
-  Log::Write(Logger::Level::Verbose, LogMsgPrefix + "Spawn new connection.");
+  LogVerbose("Spawn new connection.");
 
   return std::make_unique<CurlConnection>(
       request, options, hostDisplayName, connectionKey, connectionTimeoutOverride);
 }
 
-// Return connections at the front, keeping the oldest idle connections at the back.
 void CurlConnectionPool::MoveConnectionBackToPool(
     std::unique_ptr<CurlNetworkConnection> connection,
     bool httpKeepAlive)
@@ -2347,22 +2335,19 @@ void CurlConnectionPool::MoveConnectionBackToPool(
     return;
   }
 
-  Log::Write(Logger::Level::Verbose, "Moving connection to pool...");
+  if (Log::ShouldWrite(Logger::Level::Verbose))
+  {
+    Log::Write(Logger::Level::Verbose, "Moving connection to pool...");
+  }
 
-  decltype(CurlConnectionPool::g_curlConnectionPool
-               .ConnectionPoolIndex)::mapped_type::value_type connectionToBeRemoved;
-
-  // Lock mutex to access connection pool. mutex is unlock as soon as lock is out of scope
-  std::unique_lock<std::mutex> lock(CurlConnectionPool::ConnectionPoolMutex);
-  auto& poolId = connection->GetConnectionKey();
-  auto& hostPool = g_curlConnectionPool.ConnectionPoolIndex[poolId];
+  std::unique_ptr<CurlNetworkConnection> connectionToBeRemoved;
+  std::unique_lock<std::mutex> lock(ConnectionPoolMutex);
+  auto& hostPool = ConnectionPoolIndex[connection->GetConnectionKey()];
 
   if (hostPool.size() >= _detail::MaxConnectionsPerIndex && !hostPool.empty())
   {
-    // Remove the last connection from the pool to insert this one.
-    auto lastConnection = --hostPool.end();
-    connectionToBeRemoved = std::move(*lastConnection);
-    hostPool.erase(lastConnection);
+    connectionToBeRemoved = std::move(hostPool.back());
+    hostPool.pop_back();
   }
 
   // update the time when connection was moved back to pool
@@ -2375,18 +2360,19 @@ void CurlConnectionPool::MoveConnectionBackToPool(
     m_cleanThread.join();
   }
 
-  // Cleanup will start a background thread which will close abandoned connections from the pool.
-  // This will free-up resources from the app
-  // This is the only call to cleanup.
-  if (!m_cleanThread.joinable())
+  bool const startCleaner = !m_cleanThread.joinable();
+  if (startCleaner)
   {
-    Log::Write(Logger::Level::Verbose, "Start clean thread");
     IsCleanThreadRunning = true;
     m_cleanThread = std::thread(CleanupThread);
   }
-  else
+  lock.unlock();
+
+  if (Log::ShouldWrite(Logger::Level::Verbose))
   {
-    Log::Write(Logger::Level::Verbose, "Clean thread running. Won't start a new one.");
+    Log::Write(
+        Logger::Level::Verbose,
+        startCleaner ? "Start clean thread" : "Clean thread running. Won't start a new one.");
   }
 }
 
