@@ -408,12 +408,15 @@ namespace Azure { namespace Core { namespace Http {
     CurlSession(
         Request& request,
         std::unique_ptr<CurlNetworkConnection> connection,
-        CurlTransportOptions curlOptions)
+        CurlTransportOptions const& curlOptions)
         : m_connection(std::move(connection)), m_request(request),
           m_keepAlive(curlOptions.HttpKeepAlive), m_httpProxy(curlOptions.Proxy),
           m_httpProxyUser(curlOptions.ProxyUsername), m_httpProxyPassword(curlOptions.ProxyPassword)
     {
     }
+
+    // The stream still owns the connection and can finish reading normally.
+    void DiscardConnectionOnRelease() noexcept { m_keepAlive = false; }
 
     ~CurlSession() override
     {

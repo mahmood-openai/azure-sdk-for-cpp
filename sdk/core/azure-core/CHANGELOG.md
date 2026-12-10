@@ -4,6 +4,10 @@
 
 ### Features Added
 
+- Added FIFO selection of idle connections to `CurlTransport`. LIFO remains the default.
+- Added `CurlTransport::SendAndDiscardConnection` to close the connection used for one request
+  when its response stream is released.
+
 ### Breaking Changes
 
 ### Bugs Fixed

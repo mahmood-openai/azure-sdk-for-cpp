@@ -69,6 +69,40 @@ auto finalResult = operation.Value();
 
 Out of the box, the Azure SDK for C++ supports the libcurl and WinHTTP libraries as HTTP stacks for communicating with Azure services over the network. The SDK also provides a mechanism for `customer-implemented` _HTTP transport adapter_. [You can learn more about the transport adapter in this doc](https://github.com/Azure/azure-sdk-for-cpp/blob/main/doc/HttpTransportAdapter.md#http-transport-adapter).
 
+#### Curl connection reuse
+
+By default, `CurlTransport` borrows the most recently returned compatible connection (LIFO).
+Pass `CurlConnectionReuseOrder::Fifo` to borrow the one that has been idle the longest.
+Both orders use the same pool. Idle time starts when the previous response stream releases the
+connection.
+
+For one request, call `SendAndDiscardConnection` in place of `Send`. The transport can still
+borrow a pooled connection. Only the connection that delivers this response is marked for
+closure, and the body remains readable.
+
+```cpp
+#include <azure/core/http/curl_transport.hpp>
+
+std::vector<uint8_t> ReadOnce(Azure::Core::Url const& url, Azure::Core::Context const& context)
+{
+  using namespace Azure::Core::Http;
+  CurlTransport transport(CurlTransportOptions{}, CurlConnectionReuseOrder::Fifo);
+  Request request(HttpMethod::Get, url);
+  auto response = transport.SendAndDiscardConnection(request, context);
+  auto stream = response->ExtractBodyStream();
+  return stream->ReadToEnd(context);
+}
+```
+
+The connection closes when the stream is destroyed. If you leave the stream in the response,
+destroying the response releases it. If you extract the stream, it retains the connection even
+after EOF until you release the stream.
+
+This choice applies to one call on the concrete curl transport. If curl replaces a failed
+connection during that call, it discards the replacement that serves the response. A later
+`Send`, including a retry by an outer policy, uses normal reuse rules. The request and context
+carry no discard flag. Protocol upgrades retain their usual ownership rules.
+
 ## Troubleshooting
 
 Three main ways of troubleshooting failures are:

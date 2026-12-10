@@ -72,6 +72,15 @@ namespace Azure { namespace Core { namespace Http {
   };
 
   /**
+   * @brief Order in which the curl transport selects compatible idle connections.
+   */
+  enum class CurlConnectionReuseOrder
+  {
+    Lifo, ///< Reuse the connection returned to the pool most recently.
+    Fifo, ///< Reuse the connection that has been idle the longest.
+  };
+
+  /**
    * @brief Set the libcurl connection options like a proxy and CA path.
    */
   struct CurlTransportOptions
@@ -207,6 +216,12 @@ namespace Azure { namespace Core { namespace Http {
   class CurlTransport : public HttpTransport {
   private:
     CurlTransportOptions m_options;
+    CurlConnectionReuseOrder m_reuseOrder;
+
+    std::unique_ptr<RawResponse> SendImpl(
+        Request& request,
+        Context const& context,
+        bool discardConnection);
 
     /**
      * @brief Called when an HTTP response indicates the connection should be upgraded to
@@ -219,8 +234,13 @@ namespace Azure { namespace Core { namespace Http {
      * @brief Construct a new CurlTransport object.
      *
      * @param options Optional parameter to override the default options.
+     * @param reuseOrder Select the most recently returned (LIFO, default) or longest idle
+     * (FIFO) connection. Transports with different orders share compatible idle connections.
      */
-    CurlTransport(CurlTransportOptions const& options = CurlTransportOptions()) : m_options(options)
+    CurlTransport(
+        CurlTransportOptions const& options = CurlTransportOptions(),
+        CurlConnectionReuseOrder reuseOrder = CurlConnectionReuseOrder::Lifo)
+        : m_options(options), m_reuseOrder(reuseOrder)
     {
     }
 
@@ -250,6 +270,20 @@ namespace Azure { namespace Core { namespace Http {
      * @return unique ptr to an HTTP RawResponse.
      */
     std::unique_ptr<RawResponse> Send(Request& request, Context const& context) override;
+
+    /**
+     * @brief Send one request and discard its HTTP connection when the body stream is released.
+     *
+     * @param request Request to send using the normal connection selection order.
+     * @param context Context controlling the request lifetime.
+     * @return The response with its body stream available for reading, as with Send().
+     *
+     * @remarks The connection may come from the pool. If the transport replaces a failed
+     * connection internally, discard applies to the connection that delivers the response.
+     * Reading to EOF does not release the stream. This choice does not persist on the request
+     * or context, affect other sends, or change ownership of an upgraded connection.
+     */
+    std::unique_ptr<RawResponse> SendAndDiscardConnection(Request& request, Context const& context);
   };
 
 }}} // namespace Azure::Core::Http
