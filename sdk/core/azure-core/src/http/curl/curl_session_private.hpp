@@ -404,14 +404,18 @@ namespace Azure { namespace Core { namespace Http {
      * @param request reference to an HTTP Request.
      * @param connection A connection from the connection pool.
      * @param curlOptions Transport adapter options.
+     * @param discardConnection Whether to close the connection instead of returning it to the
+     * pool when this session is destroyed.
      */
     CurlSession(
         Request& request,
         std::unique_ptr<CurlNetworkConnection> connection,
-        CurlTransportOptions curlOptions)
+        CurlTransportOptions curlOptions,
+        bool discardConnection = false)
         : m_connection(std::move(connection)), m_request(request),
-          m_keepAlive(curlOptions.HttpKeepAlive), m_httpProxy(curlOptions.Proxy),
-          m_httpProxyUser(curlOptions.ProxyUsername), m_httpProxyPassword(curlOptions.ProxyPassword)
+          m_keepAlive(curlOptions.HttpKeepAlive && !discardConnection),
+          m_httpProxy(curlOptions.Proxy), m_httpProxyUser(curlOptions.ProxyUsername),
+          m_httpProxyPassword(curlOptions.ProxyPassword)
     {
     }
 

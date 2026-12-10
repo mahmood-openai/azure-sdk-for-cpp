@@ -199,6 +199,13 @@ namespace Azure { namespace Core { namespace Http {
      * @brief If set, enables libcurl's internal SSL session caching.
      */
     bool EnableCurlSslCaching = true;
+
+    /**
+     * @brief Reuse the oldest compatible idle connection first instead of the newest.
+     *
+     * @remark Defaults to false (LIFO). Both settings share the same connection pool.
+     */
+    bool EnableFifoConnectionReuse = false;
   };
 
   /**
@@ -215,6 +222,16 @@ namespace Azure { namespace Core { namespace Http {
     virtual void OnUpgradedConnection(std::unique_ptr<CurlNetworkConnection>&&){};
 
   public:
+    /**
+     * @brief Boolean context key. Set to true to discard the connection used by this operation
+     * instead of returning it to the pool.
+     *
+     * @remark An existing idle connection can still be used. The HTTP connection remains
+     * available to the response body stream until the stream is destroyed. This option does not
+     * affect other pooled connections or connections handed off after a protocol upgrade.
+     */
+    AZ_CORE_DLLEXPORT static const Context::Key DiscardConnection;
+
     /**
      * @brief Construct a new CurlTransport object.
      *

@@ -4,6 +4,10 @@
 
 ### Features Added
 
+- Added opt-in FIFO reuse for compatible idle curl connections via
+  `CurlTransportOptions::EnableFifoConnectionReuse` and per-operation connection discard via
+  the `CurlTransport::DiscardConnection` context key.
+
 ### Breaking Changes
 
 ### Bugs Fixed

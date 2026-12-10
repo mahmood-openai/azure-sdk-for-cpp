@@ -69,6 +69,7 @@
 #include <algorithm>
 #include <chrono>
 #include <iomanip>
+#include <iterator>
 #include <sstream>
 #include <string>
 #include <thread>
@@ -245,11 +246,8 @@ static void CleanupThread()
     for (auto index = CurlConnectionPool::g_curlConnectionPool.ConnectionPoolIndex.begin();
          index != CurlConnectionPool::g_curlConnectionPool.ConnectionPoolIndex.end();)
     {
-      // Each pool index behaves as a Last-in-First-out (connections are added to the pool with
-      // push_front). The last connection moved to the pool will be the first to be re-used. Because
-      // of this, the oldest connection in the pool can be found at the end of the list. Looping the
-      // connection pool backwards until a connection that is not expired is found or until all
-      // connections are removed.
+      // Connections are added with push_front regardless of checkout order. The oldest
+      // connections are at the end, so walk backwards until a non-expired connection is found.
       auto& connectionList = index->second;
       auto connectionIter = connectionList.end();
       while (connectionIter != connectionList.begin())
@@ -348,6 +346,8 @@ using Azure::Core::Http::_detail::CurlConnectionPool;
 Azure::Core::Http::_detail::CurlConnectionPool
     Azure::Core::Http::_detail::CurlConnectionPool::g_curlConnectionPool;
 
+const Context::Key CurlTransport::DiscardConnection{};
+
 CurlTransport::CurlTransport(Azure::Core::Http::Policies::TransportOptions const& options)
     : CurlTransport(CurlTransportOptionsFromTransportOptions(options))
 {
@@ -368,11 +368,15 @@ std::unique_ptr<RawResponse> CurlTransport::Send(Request& request, Context const
     }
   }
 
+  bool discardConnection = false;
+  context.TryGetValue(DiscardConnection, discardConnection);
+
   auto session = std::make_unique<CurlSession>(
       request,
       CurlConnectionPool::g_curlConnectionPool.ExtractOrCreateCurlConnection(
           request, m_options, connectionTimeoutOverride, false),
-      m_options);
+      m_options,
+      discardConnection);
 
   CURLcode performing;
 
@@ -402,7 +406,8 @@ std::unique_ptr<RawResponse> CurlTransport::Send(Request& request, Context const
             m_options,
             connectionTimeoutOverride,
             getConnectionOpenIntent + 1 >= _detail::RequestPoolResetAfterConnectionFailed),
-        m_options);
+        m_options,
+        discardConnection);
   }
 
   if (performing != CURLE_OK)
@@ -2260,7 +2265,7 @@ std::unique_ptr<CurlNetworkConnection> CurlConnectionPool::ExtractOrCreateCurlCo
 
   {
     decltype(CurlConnectionPool::g_curlConnectionPool
-                 .ConnectionPoolIndex)::mapped_type connectionsToBeReset;
+                 .ConnectionPoolIndex)::mapped_type connectionsToBeClosed;
 
     // Critical section. Needs to own ConnectionPoolMutex before executing
     // Lock mutex to access connection pool. mutex is unlock as soon as lock is out of scope
@@ -2274,7 +2279,7 @@ std::unique_ptr<CurlNetworkConnection> CurlConnectionPool::ExtractOrCreateCurlCo
     {
       if (resetPool)
       {
-        connectionsToBeReset = std::move(hostPoolIndex->second);
+        connectionsToBeClosed = std::move(hostPoolIndex->second);
         // clean the pool-index as requested in the call. Typically to force a new connection to be
         // created and to discard all current connections in the pool for the host-index. A caller
         // might request this after getting broken/closed connections multiple-times.
@@ -2283,22 +2288,37 @@ std::unique_ptr<CurlNetworkConnection> CurlConnectionPool::ExtractOrCreateCurlCo
       }
       else
       {
-        // get ref to first connection
-        auto fistConnectionIterator = hostPoolIndex->second.begin();
-        // move the connection ref to temp ref
-        auto connection = std::move(*fistConnectionIterator);
-        // Remove the connection ref from list
-        hostPoolIndex->second.erase(fistConnectionIterator);
+        auto& connections = hostPoolIndex->second;
+        if (options.EnableFifoConnectionReuse)
+        {
+          // FIFO may reach expired entries before the background cleaner does. Unlink them
+          // here and close them after releasing the pool mutex.
+          while (!connections.empty() && connections.back()->IsExpired())
+          {
+            connectionsToBeClosed.splice(
+                connectionsToBeClosed.end(), connections, std::prev(connections.end()));
+          }
+        }
 
-        // Remove index if there are no more connections
-        if (hostPoolIndex->second.size() == 0)
+        std::unique_ptr<CurlNetworkConnection> connection;
+        if (!connections.empty())
+        {
+          auto selected = options.EnableFifoConnectionReuse ? std::prev(connections.end())
+                                                            : connections.begin();
+          connection = std::move(*selected);
+          connections.erase(selected);
+        }
+
+        if (connections.empty())
         {
           g_curlConnectionPool.ConnectionPoolIndex.erase(hostPoolIndex);
         }
 
-        Log::Write(Logger::Level::Verbose, LogMsgPrefix + "Re-using connection from the pool.");
-        // return connection ref
-        return connection;
+        if (connection)
+        {
+          Log::Write(Logger::Level::Verbose, LogMsgPrefix + "Re-using connection from the pool.");
+          return connection;
+        }
       }
     }
   }
@@ -2311,8 +2331,7 @@ std::unique_ptr<CurlNetworkConnection> CurlConnectionPool::ExtractOrCreateCurlCo
       request, options, hostDisplayName, connectionKey, connectionTimeoutOverride);
 }
 
-// Move the connection back to the connection pool. Push it to the front so it becomes the
-// first connection to be picked next time some one ask for a connection to the pool (LIFO)
+// Return connections at the front, keeping the oldest idle connections at the back.
 void CurlConnectionPool::MoveConnectionBackToPool(
     std::unique_ptr<CurlNetworkConnection> connection,
     bool httpKeepAlive)

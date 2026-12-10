@@ -69,6 +69,33 @@ auto finalResult = operation.Value();
 
 Out of the box, the Azure SDK for C++ supports the libcurl and WinHTTP libraries as HTTP stacks for communicating with Azure services over the network. The SDK also provides a mechanism for `customer-implemented` _HTTP transport adapter_. [You can learn more about the transport adapter in this doc](https://github.com/Azure/azure-sdk-for-cpp/blob/main/doc/HttpTransportAdapter.md#http-transport-adapter).
 
+#### Curl connection reuse
+
+Curl transports normally reuse the most recently returned compatible connection (LIFO).
+Set `EnableFifoConnectionReuse` to choose the oldest compatible idle connection instead.
+Either transport can use the same pool. To discard only the connection used by an operation,
+pass a context with `CurlTransport::DiscardConnection` set to `true`:
+
+```cpp
+#include <azure/core/http/curl_transport.hpp>
+
+void ReadWithoutReturningConnection(Azure::Core::Url const& url, Azure::Core::Context const& context)
+{
+  using namespace Azure::Core::Http;
+  CurlTransportOptions options;
+  options.EnableFifoConnectionReuse = true;
+  CurlTransport transport(options);
+  Request request(HttpMethod::Get, url);
+  auto discardContext = context.WithValue(CurlTransport::DiscardConnection, true);
+  auto response = transport.Send(request, discardContext);
+  auto body = response->ExtractBodyStream();
+  body->ReadToEnd(context);
+}
+```
+
+The discard setting still allows the operation to use an idle connection. The connection is
+closed when the response body stream is destroyed, not while the caller is still reading it.
+
 ## Troubleshooting
 
 Three main ways of troubleshooting failures are:
